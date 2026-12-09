@@ -1,0 +1,1131 @@
+---
+title: "Determinanty cen mieszkań w największych miastach Polski"
+lang: pl
+format:
+  pdf:
+    documentclass: article
+    papersize: a4
+    fontsize: 11pt
+    geometry: margin=2.5cm
+    number-sections: true
+    toc: false
+    fig-pos: "H"
+    fig-width: 6.3
+    fig-height: 3.6
+    pdf-engine: xelatex
+    colorlinks: true
+    linkcolor: black
+    toccolor: black
+    urlcolor: black
+    citecolor: black
+    filecolor: black
+    include-in-header:
+      text: |
+        \usepackage{float}
+        \usepackage{booktabs}
+        \usepackage{setspace}
+        \setstretch{1.15}
+        \renewcommand{\arraystretch}{1.1}
+        \usepackage{needspace}
+        \usepackage{etoolbox}
+        \AtBeginEnvironment{longtable}{\small}
+        \AtBeginDocument{\renewcommand{\maketitle}{}}
+execute:
+  echo: false
+  warning: false
+  message: false
+jupyter: python3
+---
+
+```{=latex}
+\begin{titlepage}
+\centering
+{\large Akademia Górniczo-Hutnicza im. Stanisława Staszica w Krakowie\par}
+{\large Wydział Zarządzania\par}
+\vspace{0.4cm}
+{Kierunek: Informatyka i Ekonometria\par}
+\vspace{3.5cm}
+{\Large Projekt zaliczeniowy z przedmiotu\par}
+{\Large \textit{Ekonometria danych panelowych}\par}
+\vspace{1.2cm}
+\rule{\linewidth}{0.4pt}\par
+\vspace{0.4cm}
+{\LARGE\bfseries Determinanty cen mieszkań\\[0.2cm] w największych miastach Polski\par}
+\vspace{0.3cm}
+{\large Analiza panelowa 37 miast na prawach powiatu, 2010--2024\par}
+\vspace{0.4cm}
+\rule{\linewidth}{0.4pt}\par
+\vfill
+\begin{flushright}
+{\large Autorzy: Kacper Kwak, Adrian Marek\par}
+\end{flushright}
+\vspace{2cm}
+\end{titlepage}
+\tableofcontents
+\newpage
+```
+
+```{python}
+#| label: setup
+import warnings
+warnings.filterwarnings("ignore")
+
+import re
+from types import SimpleNamespace
+
+import matplotlib as mpl
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import statsmodels.api as sm
+import statsmodels.formula.api as smf
+from IPython.display import Markdown, display
+from linearmodels.iv import IV2SLS
+from linearmodels.panel import PanelOLS, PooledOLS
+from scipy import stats
+from statsmodels.stats.diagnostic import het_breuschpagan
+from statsmodels.stats.outliers_influence import variance_inflation_factor
+
+# wczytanie
+DATA = "dane_EDP.xlsx"
+ALPHA = 0.10  # poziom istotności przy doborze zmiennych
+
+# ---- wygląd wykresów ----
+BLUE, ORANGE, AQUA, YELLOW, RED = "#257de0", "#f47230", "#00b894", "#f2a600", "#ec4647"
+INK, INK2, GRID = "#191919", "#666666", "#e6e6e6"
+mpl.rcParams.update({
+    "font.size": 9, "axes.edgecolor": INK2, "axes.labelcolor": INK2,
+    "xtick.color": INK2, "ytick.color": INK2, "axes.spines.top": False,
+    "axes.spines.right": False, "axes.grid": True, "grid.color": GRID,
+    "grid.linewidth": 0.6, "axes.axisbelow": True, "legend.frameon": False,
+    "figure.dpi": 150, "lines.linewidth": 2,
+})
+
+
+# ---- pomocnicze funkcje formatowania (polski zapis liczb) ----
+def pl(x, d=3):
+    if x is None or (isinstance(x, float) and np.isnan(x)):
+        return "–"
+    s = f"{x:,.{d}f}".replace(",", " ").replace(".", ",").replace("-", "\u2212")
+    return s
+
+
+def plm(x, d=3):
+    return pl(x, d).replace(",", "{,}")
+
+
+def pv(p):
+    return "< 0,001" if p < 0.001 else pl(p, 3)
+
+
+def pt(p):
+    return "p < 0,001" if p < 0.001 else "p = " + pl(p, 3)
+
+
+def stars(p):
+    return "\\*\\*\\*" if p < 0.01 else "\\*\\*" if p < 0.05 else "\\*" if p < 0.10 else ""
+
+
+def _nb(c):
+    """Liczby w tabelach: spacje niełamliwe, żeby liczba nie dzieliła się między wiersze."""
+    c = str(c)
+    return c.replace(" ", "\u00a0") if re.fullmatch(r"[\u2212\-\d ,.()<*\\]+", c) else c
+
+
+def show(d, index=True):
+    display(Markdown(d.map(_nb).to_markdown(index=index, disable_numparse=True)))
+
+
+NAZWY = {
+    "const": "stała",
+    "L1.ln_cena": "ln cena$_{t-1}$",
+    "ln_cena": "ln cena m$^2$",
+    "ln_wyn": "ln wynagrodzenie",
+    "cena_m2": "cena m$^2$ [zł]",
+    "wynagrodzenie": "wynagrodzenie [zł]",
+    "bezrobocie": "bezrobocie [%]",
+    "mieszk_na_1000": "mieszk. oddane /1000",
+    "saldo_migr_na_1000": "saldo migr. /1000",
+}
+
+# ---- dane ----
+df = pd.read_excel(DATA).sort_values(["miasto", "rok"]).reset_index(drop=True)
+df["ln_cena"] = np.log(df["cena_m2"])
+df["ln_wyn"] = np.log(df["wynagrodzenie"])
+p = df.set_index(["miasto", "rok"])
+N = p.index.get_level_values(0).nunique()
+T = p.index.get_level_values(1).nunique()
+NT = len(p)
+Y = "ln_cena"
+X_ALL = ["ln_wyn", "bezrobocie", "mieszk_na_1000", "saldo_migr_na_1000"]
+```
+
+# Wprowadzenie
+
+Ceny mieszkań w dużych polskich miastach wzrosły w latach 2010--2024 w sposób bezprecedensowy, ale tempo tego wzrostu było wyraźnie zróżnicowane między ośrodkami. Naturalne jest pytanie, na ile różnice cen między miastami i w czasie wynikają z lokalnych czynników ekonomicznych -- poziomu wynagrodzeń, sytuacji na rynku pracy, podaży nowych mieszkań i napływu ludności -- a na ile z czynników wspólnych dla całego kraju, takich jak stopy procentowe, inflacja, dostępność kredytu hipotecznego czy rządowe programy wsparcia (np. *Bezpieczny Kredyt 2%* w 2023 r.).
+
+**Celem projektu** jest zbudowanie i zweryfikowanie modelu ekonometrycznego dla danych panelowych opisującego średnią cenę 1 m$^2$ lokali mieszkalnych w 37 największych miastach na prawach powiatu w latach 2010--2024 oraz ocena wpływu lokalnych zmiennych makroekonomicznych na tę cenę.
+
+Postawiono następujące hipotezy badawcze:
+
+1. Wyższe wynagrodzenia w mieście podnoszą ceny mieszkań (efekt popytowy, zdolność kredytowa).
+2. Wyższa stopa bezrobocia obniża ceny mieszkań.
+3. Dodatnie saldo migracji (napływ ludności) podnosi ceny mieszkań.
+4. Związek ceny z liczbą mieszkań oddawanych do użytkowania jest niejednoznaczny: większa podaż powinna obniżać ceny, ale deweloperzy budują więcej tam, gdzie ceny są wysokie (odwrotna przyczynowość).
+
+Struktura pracy odpowiada kolejnym etapom badania: rozdział 2 opisuje dane, rozdział 3 dotyczy wyboru postaci modelu panelowego, rozdział 4 -- doboru zmiennych, rozdział 5 -- weryfikacji założeń dotyczących składnika losowego, rozdział 6 przedstawia ostateczny model statyczny, a rozdział 7 -- model dynamiczny. Całość obliczeń wykonano w języku Python (pakiety `linearmodels`, `statsmodels`, `scipy`); estymator GMM Arellano--Bonda zaimplementowano samodzielnie.
+
+# Prezentacja i opis danych
+
+## Źródło danych i opis zmiennych
+
+Dane pochodzą z **Banku Danych Lokalnych GUS** (BDL). Panel obejmuje `{python} N` miast na prawach powiatu w `{python} T` latach (2010--2024), łącznie `{python} NT` obserwacji. Panel jest **zbilansowany** -- dla każdego miasta dostępne są wszystkie lata i nie ma braków danych.
+
+Do próby zakwalifikowano miasta na prawach powiatu, które w 2010 r. liczyły ponad 100 tys. mieszkańców. Próg ustalono dla jednego roku, aby skład próby był stały w całym okresie. Z tego powodu w próbie nie ma Wałbrzycha (w 2010 r. nie był miastem na prawach powiatu -- status ten odzyskał w 2013 r.). Z próby usunięto Koszalin, dla którego GUS nie publikuje średniej ceny 1 m$^2$ w latach 2020--2022.
+
+```{=latex}
+\Needspace{14\baselineskip}
+```
+
+```{python}
+#| label: tbl-zmienne
+#| tbl-colwidths: [22, 14, 64]
+#| tbl-cap: "Zmienne wykorzystane w badaniu"
+zm = pd.DataFrame([
+    ["cena_m2", "zależna", "Średnia cena 1 m$^2$ lokali mieszkalnych sprzedanych w transakcjach rynkowych [zł]"],
+    ["wynagrodzenie", "objaśniająca", "Przeciętne miesięczne wynagrodzenie brutto [zł] (podmioty powyżej 9 pracujących)"],
+    ["bezrobocie", "objaśniająca", "Stopa bezrobocia rejestrowanego [%]"],
+    ["mieszk_na_1000", "objaśniająca", "Mieszkania oddane do użytkowania na 1000 mieszkańców"],
+    ["saldo_migr_na_1000", "objaśniająca", "Saldo migracji na pobyt stały na 1000 mieszkańców"],
+], columns=["Zmienna", "Rola", "Opis"])
+show(zm, index=False)
+```
+
+Zmienne `mieszk_na_1000` i `saldo_migr_na_1000` wyznaczono jako iloraz wartości bezwzględnych (liczby mieszkań oddanych do użytkowania, salda migracji) i liczby ludności, pomnożony przez 1000. Dzięki temu są porównywalne między miastami różnej wielkości. Seria mieszkań oddanych do użytkowania pochodzi z kilku tematów BDL (zmiana klasyfikacji w 2018 i 2020 r.); sprawdzono, że jest spójna w czasie.
+
+Do modelowania cenę mieszkania i wynagrodzenie przekształcono logarytmicznie (`ln_cena`, `ln_wyn`). Ma to trzy zalety: (i) parametr przy `ln_wyn` jest elastycznością, (ii) logarytm stabilizuje wariancję zmiennych o rozkładzie prawostronnie skośnym, (iii) obie zmienne są **nominalne**, a w modelu logarytmicznym z efektami czasowymi wspólny deflator (np. CPI) jest w całości pochłaniany przez efekty czasowe, ponieważ $\ln(P_{it}/\text{CPI}_t) = \ln P_{it} - \ln \text{CPI}_t$. Nie ma więc potrzeby osobnego urealniania danych.
+
+Przy interpretacji wyników należy pamiętać o kilku cechach danych:
+
+```{python}
+d_lud = df.groupby("miasto")["ludnosc"].pct_change() * 100
+skok = df.assign(d=d_lud)
+s2020 = skok[skok.rok == 2020]["d"]
+zg = skok[(skok.miasto == "Zielona Góra") & (skok.rok == 2015)]["d"].iloc[0]
+op = skok[(skok.miasto == "Opole") & (skok.rok == 2017)]["d"].iloc[0]
+```
+
+- **Skok liczby ludności w 2020 r.** -- GUS przeliczył dane o ludności po Narodowym Spisie Powszechnym 2021. Zmiana liczby ludności w 2020 r. wynosi w próbie od `{python} pl(s2020.min(), 1)`% do `{python} pl(s2020.max(), 1)`% i nie odzwierciedla realnych procesów demograficznych. Wpływa to w niewielkim stopniu na zmienne liczone na 1000 mieszkańców.
+- **Zmiany granic administracyjnych** -- Zielona Góra została połączona z gminą wiejską w 2015 r. (wzrost ludności o `{python} pl(zg, 1)`%), a Opole poszerzono w 2017 r. (o `{python} pl(op, 1)`%). Odporność wyników na te zmiany sprawdzono w podrozdziale 6.3.
+- **Wspólny trend** -- ceny i płace są nominalne i rosną razem we wszystkich miastach, co stwarza ryzyko **regresji pozornej**: silna korelacja może wynikać wyłącznie z obecności wspólnego trendu.
+
+## Analiza podstawowych statystyk
+
+```{=latex}
+\Needspace{14\baselineskip}
+```
+
+```{python}
+#| label: tbl-opisowe
+#| tbl-colwidths: [17, 10, 10, 10, 10, 10, 10, 10, 13]
+#| tbl-cap: "Statystyki opisowe (N = 37 miast, T = 15 lat). Odchylenie standardowe rozłożono na część międzyobiektową (między miastami) i wewnątrzobiektową (w czasie, w obrębie miasta). V – współczynnik zmienności (nie liczono go dla salda migracji, które przyjmuje wartości ujemne)."
+rows = []
+for v in ["cena_m2", "wynagrodzenie", "bezrobocie", "mieszk_na_1000", "saldo_migr_na_1000"]:
+    s = p[v]
+    within = s - s.groupby(level=0).transform("mean") + s.mean()
+    d = 0 if s.abs().max() > 1000 else 2
+    cv = pl(s.std() / s.mean() * 100, 1) if s.min() > 0 else "–"
+    rows.append([NAZWY[v], pl(s.mean(), d), pl(s.median(), d), pl(s.std(), d),
+                 pl(s.groupby(level=0).mean().std(), d), pl(within.std(), d),
+                 pl(s.min(), d), pl(s.max(), d), cv])
+show(pd.DataFrame(rows, columns=["Zmienna", "Średnia", "Mediana", "SD ogółem", "SD między",
+                                 "SD wewnątrz", "Min", "Max", "V [%]"]), index=False)
+```
+
+```{python}
+c = df.pivot(index="rok", columns="miasto", values="cena_m2")
+med10, med24 = c.loc[2010].median(), c.loc[2024].median()
+wzrost_med = (med24 / med10 - 1) * 100
+w = df.pivot(index="rok", columns="miasto", values="wynagrodzenie")
+wzrost_wyn = (w.loc[2024].median() / w.loc[2010].median() - 1) * 100
+top24 = c.loc[2024].idxmax(); bot24 = c.loc[2024].idxmin()
+b = df.pivot(index="rok", columns="miasto", values="bezrobocie")
+gr = (c.loc[2024] / c.loc[2010] - 1) * 100
+```
+
+Średnia cena 1 m$^2$ w próbie wynosi `{python} pl(p.cena_m2.mean(), 0)` zł, ale rozrzut jest bardzo duży (od `{python} pl(p.cena_m2.min(), 0)` do `{python} pl(p.cena_m2.max(), 0)` zł). Mediana ceny w miastach wzrosła z `{python} pl(med10, 0)` zł w 2010 r. do `{python} pl(med24, 0)` zł w 2024 r., czyli o `{python} pl(wzrost_med, 0)`%. W tym samym czasie mediana wynagrodzenia wzrosła o `{python} pl(wzrost_wyn, 0)`%. Najdroższym miastem w 2024 r. była `{python} top24` (`{python} pl(c.loc[2024].max(), 0)` zł/m$^2$), a najtańszym `{python} bot24` (`{python} pl(c.loc[2024].min(), 0)` zł/m$^2$). Najszybciej ceny rosły w mieście `{python} gr.idxmax()` (o `{python} pl(gr.max(), 0)`%), a najwolniej w mieście `{python} gr.idxmin()` (o `{python} pl(gr.min(), 0)`%).
+
+```{python}
+sm_ = df.groupby("miasto")["saldo_migr_na_1000"].mean().sort_values()
+dod = sm_[sm_ > 0].sort_values(ascending=False).index.tolist()
+```
+
+Stopa bezrobocia spadła z mediany `{python} pl(b.loc[2010].median(), 1)`% w 2010 r. do `{python} pl(b.loc[2024].median(), 1)`% w 2024 r. Najbardziej zróżnicowane względnie są liczba mieszkań oddawanych do użytkowania i stopa bezrobocia (współczynnik zmienności około 65--70%). Średnie saldo migracji jest dodatnie tylko w `{python} len(dod)` miastach (`{python} ", ".join(dod)`). W pozostałych jest ujemne, także w dużych ośrodkach takich jak Poznań czy Łódź -- odzwierciedla to zarówno odpływ ludności z miast przemysłowych (np. `{python} ", ".join(sm_.index[:3])`), jak i suburbanizację, czyli przeprowadzki do gmin podmiejskich.
+
+Rozkład odchylenia standardowego na części (@tbl-opisowe) pokazuje, że dla ceny zmienność między miastami i zmienność w czasie są podobnego rzędu, a dla wynagrodzenia wyraźnie dominuje zmienność w czasie. Duża jej część ma jednak charakter **wspólny** dla wszystkich miast (ogólny trend wzrostowy płac i cen). Dla zmiennych opisujących budownictwo i migracje dominuje zróżnicowanie między miastami.
+
+```{python}
+#| label: fig-ceny
+#| fig-cap: "Średnia cena 1 m$^2$ mieszkania w 37 miastach w latach 2010–2024. Szare linie – pozostałe miasta, czarna przerywana – mediana."
+fig, ax = plt.subplots()
+for m_ in c.columns:
+    ax.plot(c.index, c[m_], color="#c8c8c8", lw=0.8, zorder=1)
+hl = {"Warszawa": BLUE, "Kraków": ORANGE, "Gdańsk": AQUA, "Bytom": RED}
+for m_, col in hl.items():
+    ax.plot(c.index, c[m_], color=col, lw=2, zorder=3)
+    ax.annotate(m_, (2024.2, c.loc[2024, m_]), color=INK, fontsize=8, va="center")
+ax.plot(c.index, c.median(axis=1), color=INK, lw=1.6, ls="--", zorder=2)
+ax.annotate("mediana", (2024.2, c.loc[2024].median()), color=INK, fontsize=8, va="center")
+ax.set_xlim(2010, 2026.3); ax.set_ylabel("zł za m²")
+ax.yaxis.set_major_formatter(mpl.ticker.FuncFormatter(lambda v, _: f"{v:,.0f}".replace(",", " ")))
+plt.tight_layout(); plt.show()
+```
+
+@fig-ceny pokazuje, że do 2017 r. ceny były niemal stałe, a od 2018 r. rosną bardzo szybko we wszystkich miastach, ze szczególnym przyspieszeniem w 2023--2024 r. (program *Bezpieczny Kredyt 2%*). Trajektorie poszczególnych miast są w dużej mierze równoległe: różnice dotyczą głównie poziomu, a nie kształtu ścieżki. Taki obraz już na tym etapie sugeruje, że w modelu potrzebne będą zarówno efekty indywidualne (różny poziom cen), jak i efekty czasowe (wspólna ścieżka).
+
+## Analiza zależności pomiędzy zmiennymi
+
+```{python}
+#| label: fig-korelacje
+#| fig-cap: "Współczynniki korelacji liniowej Pearsona między zmiennymi (wszystkie 555 obserwacji)."
+from matplotlib.colors import LinearSegmentedColormap
+vv = ["cena_m2", "wynagrodzenie", "bezrobocie", "mieszk_na_1000", "saldo_migr_na_1000", "ln_cena", "ln_wyn"]
+lab = ["cena m²", "wynagrodzenie", "bezrobocie", "mieszk./1000", "saldo migr./1000", "ln cena", "ln wynagr."]
+R = p[vv].corr()
+cmap = LinearSegmentedColormap.from_list("div", [BLUE, "#efefef", RED])
+fig, ax = plt.subplots(figsize=(5.6, 4.2))
+im = ax.imshow(R.values, cmap=cmap, vmin=-1, vmax=1)
+ax.set_xticks(range(len(vv)), lab, rotation=40, ha="right"); ax.set_yticks(range(len(vv)), lab)
+ax.grid(False)
+for i in range(len(vv)):
+    for j in range(len(vv)):
+        ax.text(j, i, pl(R.values[i, j], 2), ha="center", va="center", fontsize=7.5, color=INK)
+fig.colorbar(im, ax=ax, shrink=0.8)
+plt.tight_layout(); plt.show()
+```
+
+```{python}
+def tw(s):
+    """Odchylenia od średnich obiektowych i czasowych (transformacja dwukierunkowa)."""
+    return s - s.groupby(level=0).transform("mean") - s.groupby(level=1).transform("mean") + s.mean()
+
+r_w = p[[Y] + X_ALL].apply(tw).corr()[Y]
+```
+
+Cena 1 m$^2$ jest najsilniej skorelowana z wynagrodzeniem (`{python} pl(R.loc["cena_m2", "wynagrodzenie"], 2)`) i z liczbą oddawanych mieszkań na 1000 mieszkańców (`{python} pl(R.loc["cena_m2", "mieszk_na_1000"], 2)`). Z bezrobociem korelacja jest ujemna (`{python} pl(R.loc["cena_m2", "bezrobocie"], 2)`), a z saldem migracji umiarkowanie dodatnia (`{python} pl(R.loc["cena_m2", "saldo_migr_na_1000"], 2)`). Kierunki korelacji są zgodne z hipotezami 1--3. Dodatnia korelacja z liczbą oddawanych mieszkań (zamiast ujemnej, jakiej można by oczekiwać z punktu widzenia podaży) wskazuje na odwrotną przyczynowość: deweloperzy budują więcej tam, gdzie mieszkania są drogie i popyt jest wysoki.
+
+Wynagrodzenie i bezrobocie są skorelowane na poziomie `{python} pl(R.loc["wynagrodzenie", "bezrobocie"], 2)`, a liczba mieszkań i saldo migracji na poziomie `{python} pl(R.loc["mieszk_na_1000", "saldo_migr_na_1000"], 2)` -- żadna z tych wartości nie wskazuje na silną współliniowość (zostanie to sprawdzone współczynnikami VIF w rozdziale 4).
+
+Korelacje „ogółem” mieszają jednak trzy źródła zmienności: różnice między miastami, wspólny trend w czasie oraz specyficzne dla miast odchylenia od tego trendu. Jeśli od każdej zmiennej odjąć średnią dla miasta i średnią dla roku, korelacja ln ceny z ln wynagrodzenia spada z `{python} pl(R.loc["ln_cena", "ln_wyn"], 2)` do `{python} pl(r_w["ln_wyn"], 2)`, a z bezrobociem wynosi `{python} pl(r_w["bezrobocie"], 2)`. Wysoka korelacja ogółem wynika więc niemal wyłącznie z różnic poziomów między miastami i wspólnego trendu -- co jest kluczowe dla interpretacji dalszych wyników.
+
+```{python}
+#| label: fig-scatter
+#| fig-cap: "Zależność ln ceny 1 m$^2$ od ln wynagrodzenia. Kolor oznacza rok (jaśniejszy – wcześniejszy)."
+fig, ax = plt.subplots(figsize=(6.3, 3.4))
+cm = LinearSegmentedColormap.from_list("seq", ["#b6d5f8", "#0e3d7e"])
+sc = ax.scatter(p.ln_wyn, p.ln_cena, c=p.index.get_level_values(1), cmap=cm, s=14,
+                edgecolor="white", linewidth=0.5)
+cb = fig.colorbar(sc, ax=ax); cb.set_label("rok")
+ax.set_xlabel("ln wynagrodzenie"); ax.set_ylabel("ln cena m²")
+plt.tight_layout(); plt.show()
+```
+
+@fig-scatter dobrze ilustruje problem: chmura punktów jest wydłużona głównie dlatego, że w kolejnych latach rosną jednocześnie płace i ceny we wszystkich miastach (przesunięcie kolorów). W obrębie jednego roku (punkty tego samego koloru) zależność również jest dodatnia -- miasta o wyższych płacach mają wyższe ceny -- ale jest wyraźnie słabsza.
+
+# Wybór postaci modelu
+
+## Rozważane modele
+
+Ogólna postać liniowego modelu panelowego jest następująca:
+$$
+\ln \text{cena}_{it} = \beta_0 + \mathbf{x}_{it}'\boldsymbol\beta + \mu_i + \lambda_t + \varepsilon_{it},
+\qquad i = 1,\dots,37,\; t = 2010,\dots,2024,
+$$
+gdzie $\mathbf{x}_{it}$ to wektor zmiennych objaśniających (`ln_wyn`, `bezrobocie`, `mieszk_na_1000`, `saldo_migr_na_1000`), $\mu_i$ -- efekt indywidualny miasta (stałe w czasie, nieobserwowalne cechy miasta: atrakcyjność, położenie, struktura zabudowy), $\lambda_t$ -- efekt czasowy (czynniki wspólne dla wszystkich miast w danym roku: stopy procentowe, inflacja, polityka kredytowa banków, programy rządowe), a $\varepsilon_{it}$ -- składnik losowy.
+
+Oszacowano siedem wariantów modelu:
+
+- **model regresji łącznej** (*pooled OLS*): $\mu_i = \lambda_t = 0$, estymacja MNK na połączonych danych;
+- **modele z efektami ustalonymi** (FE): $\mu_i$ i/lub $\lambda_t$ traktowane jako parametry; estymator *within*, który usuwa efekty, odejmując odpowiednie średnie. Model jednokierunkowy z efektami indywidualnymi (FE-i), jednokierunkowy z efektami czasowymi (FE-t) oraz dwukierunkowy (FE-it);
+- **modele z efektami losowymi** (RE): $\mu_i$ i/lub $\lambda_t$ traktowane jako zmienne losowe nieskorelowane ze zmiennymi objaśniającymi; estymacja UMNK (FGLS) z komponentami wariancji szacowanymi metodą Amemiyi. Analogicznie RE-i, RE-t i RE-it.
+
+```{python}
+def r2_panel(y, X, b):
+    """R^2 ogólny i wewnątrzobiektowy liczone z części Xb (bez efektów)."""
+    xb = X.values @ b
+    r2o = np.corrcoef(y, xb)[0, 1] ** 2
+    dm = lambda s: s - s.groupby(level=0).transform("mean")
+    r2w = np.corrcoef(dm(y), dm(pd.Series(xb, index=y.index)))[0, 1] ** 2
+    return r2o, r2w
+
+
+def re_gls(xs, effect, data=None):
+    """Model z efektami losowymi (UMNK), effect: 'i', 't' lub 'it'.
+    Komponenty wariancji metodą Amemiyi (na podstawie reszt estymatora within)."""
+    data = p if data is None else data
+    y, X = data[Y], data[xs]
+    n_ = X.index.get_level_values(0).nunique(); t_ = X.index.get_level_values(1).nunique()
+    K = len(xs)
+    fe = PanelOLS(y, X, entity_effects=effect in ("i", "it"),
+                  time_effects=effect in ("t", "it")).fit()
+    dfr = {"i": n_ * t_ - n_ - K, "t": n_ * t_ - t_ - K, "it": (n_ - 1) * (t_ - 1) - K}[effect]
+    s_nu = fe.resid_ss / dfr
+    u = y - X.values @ fe.params.values
+    u = u - u.mean()
+    s1 = t_ * (u.groupby(level=0).mean() ** 2).sum() / (n_ - 1)
+    s2 = n_ * (u.groupby(level=1).mean() ** 2).sum() / (t_ - 1)
+    s_mu = max((s1 - s_nu) / t_, 0) if effect in ("i", "it") else 0.0
+    s_la = max((s2 - s_nu) / n_, 0) if effect in ("t", "it") else 0.0
+    th1 = 1 - np.sqrt(s_nu / (t_ * s_mu + s_nu))
+    th2 = 1 - np.sqrt(s_nu / (n_ * s_la + s_nu))
+    th3 = th1 + th2 + np.sqrt(s_nu / (t_ * s_mu + n_ * s_la + s_nu)) - 1
+    Z = sm.add_constant(X)
+    trf = lambda s: (s - th1 * s.groupby(level=0).transform("mean")
+                     - th2 * s.groupby(level=1).transform("mean") + th3 * s.mean())
+    m = sm.OLS(trf(y).values, Z.apply(trf).values).fit()
+    par = pd.Series(m.params, index=Z.columns)
+    cov = pd.DataFrame(m.cov_params(), index=Z.columns, columns=Z.columns)
+    se = np.sqrt(np.diag(cov))
+    return SimpleNamespace(params=par, std_errors=pd.Series(se, index=Z.columns),
+                           pvalues=pd.Series(m.pvalues, index=Z.columns), cov=cov,
+                           sigma_nu=s_nu, sigma_mu=s_mu, sigma_la=s_la, theta=(th1, th2))
+
+
+def fit_static(xs, data=None):
+    data = p if data is None else data
+    y, X = data[Y], data[xs]
+    Xc = sm.add_constant(X)
+    m = {
+        "Pooled": PooledOLS(y, Xc).fit(),
+        "FE-i": PanelOLS(y, Xc, entity_effects=True).fit(),
+        "FE-t": PanelOLS(y, Xc, time_effects=True).fit(),
+        "FE-it": PanelOLS(y, Xc, entity_effects=True, time_effects=True).fit(),
+        "RE-i": re_gls(xs, "i", data),
+        "RE-t": re_gls(xs, "t", data),
+        "RE-it": re_gls(xs, "it", data),
+    }
+    return m
+
+
+def tab_models(models, rows, extra=None, names=NAZWY):
+    """Tabela porównawcza: oszacowanie z gwiazdkami, pod spodem błąd standardowy."""
+    out = []
+    for v in rows:
+        r1, r2 = [names.get(v, v)], [""]
+        for m in models.values():
+            if v in m.params.index:
+                r1.append(pl(m.params[v], 4) + stars(m.pvalues[v]))
+                r2.append("(" + pl(m.std_errors[v], 4) + ")")
+            else:
+                r1.append(""); r2.append("")
+        out += [r1, r2]
+    if extra:
+        for k, vals in extra.items():
+            out.append([k] + vals)
+    return pd.DataFrame(out, columns=["Zmienna"] + list(models.keys()))
+
+
+M = fit_static(X_ALL)
+r2 = {k: r2_panel(p[Y], p[X_ALL], m.params[X_ALL].values) for k, m in M.items()}
+```
+
+```{python}
+#| label: tbl-modele
+#| tbl-colwidths: [16, 12, 12, 12, 12, 12, 12, 12]
+#| tbl-cap: "Oszacowania siedmiu wariantów modelu (zmienna zależna: ln cena 1 m$^2$). W nawiasach klasyczne błędy standardowe; \\*\\*\\* p < 0,01, \\*\\* p < 0,05, \\* p < 0,10. R$^2$ liczone dla części $\\mathbf{x}_{it}'\\hat{\\boldsymbol\\beta}$ (bez efektów)."
+show(tab_models(M, ["const"] + X_ALL, extra={
+    "R$^2$ ogólny": [pl(r2[k][0], 3) for k in M],
+    "R$^2$ within": [pl(r2[k][1], 3) for k in M],
+}), index=False)
+```
+
+@tbl-modele pokazuje bardzo duże różnice między wariantami. W modelach bez efektów czasowych (Pooled, FE-i, RE-i) elastyczność ceny względem wynagrodzenia jest wysoka i silnie istotna (od `{python} pl(M["Pooled"].params["ln_wyn"], 2)` do `{python} pl(M["FE-i"].params["ln_wyn"], 2)`). Po uwzględnieniu efektów czasowych i indywidualnych jednocześnie (FE-it, RE-it) oszacowanie spada praktycznie do zera i traci istotność. Jest to typowy objaw **regresji pozornej**: w modelach jednokierunkowych z efektami indywidualnymi zmienna `ln_wyn` przejmuje rolę wspólnego trendu czasowego. W modelach FE-i i RE-i zmienia się też znak przy bezrobociu (dodatni, sprzeczny z teorią), bo bezrobocie spadało w całym okresie, a ceny rosły -- kolejny skutek pominięcia efektów czasowych. Wybór między wariantami przeprowadzono za pomocą testów statystycznych.
+
+## Testy wyboru postaci modelu
+
+**Test F (istotności efektów ustalonych).** Porównuje sumy kwadratów reszt modelu ograniczonego (np. regresji łącznej) i nieograniczonego (z efektami):
+$$
+F = \frac{(RSS_R - RSS_U)/q}{RSS_U/(NT - k_U)} \sim F(q,\, NT-k_U),
+$$
+gdzie $q$ to liczba dodatkowych parametrów efektów. $H_0$: wszystkie efekty są równe (np. $\mu_1 = \dots = \mu_N$), czyli model ograniczony jest wystarczający; $H_1$: efekty są zróżnicowane.
+
+**Test Breuscha--Pagana (mnożnika Lagrange'a).** Sprawdza, czy wariancja efektów losowych jest zerowa, na podstawie reszt $e_{it}$ z regresji łącznej. Dla efektów indywidualnych:
+$$
+LM_\mu = \frac{NT}{2(T-1)}\left[\frac{\sum_i \left(\sum_t e_{it}\right)^2}{\sum_i\sum_t e_{it}^2} - 1\right]^2 \sim \chi^2(1),
+$$
+analogicznie $LM_\lambda$ dla efektów czasowych, a wersja dwukierunkowa to $LM_\mu + LM_\lambda \sim \chi^2(2)$. $H_0$: $\sigma^2_\mu = 0$ (brak efektów losowych, wystarcza regresja łączna); $H_1$: $\sigma^2_\mu > 0$.
+
+**Test Hausmana.** Rozstrzyga między FE a RE. Przy $H_0$ efekty indywidualne nie są skorelowane ze zmiennymi objaśniającymi i oba estymatory są zgodne (RE jest efektywniejszy); przy $H_1$ zgodny jest tylko estymator FE:
+$$
+H = (\hat{\boldsymbol\beta}_{FE} - \hat{\boldsymbol\beta}_{RE})'\left[\widehat{\text{Var}}(\hat{\boldsymbol\beta}_{FE}) - \widehat{\text{Var}}(\hat{\boldsymbol\beta}_{RE})\right]^{-1}(\hat{\boldsymbol\beta}_{FE} - \hat{\boldsymbol\beta}_{RE}) \sim \chi^2(k).
+$$
+Ponieważ w małych próbach różnica macierzy kowariancji nie musi być dodatnio określona (statystyka może wyjść ujemna), uzupełniono go **testem Mundlaka** -- regresyjną wersją testu Hausmana, odporną na heteroskedastyczność i autokorelację. Do modelu dodaje się średnie obiektowe zmiennych $\bar{\mathbf{x}}_i$ i testuje (testem Walda z odpornymi błędami) ich łączną nieistotność; $H_0$: efekty RE są właściwe.
+
+```{python}
+K = len(X_ALL)
+rss = {k: float(M[k].resid_ss) for k in ["Pooled", "FE-i", "FE-t", "FE-it"]}
+
+
+def ftest(r_r, r_u, q, dfu):
+    F = ((r_r - r_u) / q) / (r_u / dfu)
+    return F, 1 - stats.f.cdf(F, q, dfu), f"F({q}, {dfu})"
+
+
+tests = []
+F_i = ftest(rss["Pooled"], rss["FE-i"], N - 1, NT - N - K)
+F_t = ftest(rss["Pooled"], rss["FE-t"], T - 1, NT - T - K)
+F_it = ftest(rss["Pooled"], rss["FE-it"], N + T - 2, (N - 1) * (T - 1) - K)
+F_t_i = ftest(rss["FE-i"], rss["FE-it"], T - 1, (N - 1) * (T - 1) - K)
+F_i_t = ftest(rss["FE-t"], rss["FE-it"], N - 1, (N - 1) * (T - 1) - K)
+
+e = M["Pooled"].resids.values.reshape(N, T)
+S = (e ** 2).sum()
+LM_i = NT / (2 * (T - 1)) * ((e.sum(1) ** 2).sum() / S - 1) ** 2
+LM_t = NT / (2 * (N - 1)) * ((e.sum(0) ** 2).sum() / S - 1) ** 2
+LM_it = LM_i + LM_t
+
+
+def hausman(fe, re, xs):
+    d = (fe.params[xs] - re.params[xs]).values
+    V = (fe.cov.loc[xs, xs] - re.cov.loc[xs, xs]).values
+    H = float(d @ np.linalg.pinv(V) @ d)
+    return H, (1 - stats.chi2.cdf(H, len(xs))) if H >= 0 else np.nan
+
+
+H_i = hausman(M["FE-i"], M["RE-i"], X_ALL)
+H_t = hausman(M["FE-t"], M["RE-t"], X_ALL)
+H_it = hausman(M["FE-it"], M["RE-it"], X_ALL)
+
+
+def mundlak(xs, time=False):
+    q = p.copy()
+    means = []
+    for v in xs:
+        q["m_" + v] = q.groupby(level=0)[v].transform("mean"); means.append("m_" + v)
+    Z = q[xs + means]
+    if time:
+        yd = pd.get_dummies(q.index.get_level_values(1), prefix="r", drop_first=True).astype(float)
+        yd.index = q.index
+        Z = pd.concat([Z, yd], axis=1)
+    m = PooledOLS(q[Y], sm.add_constant(Z)).fit(cov_type="clustered", cluster_entity=True)
+    w = m.wald_test(formula=", ".join(f"{c_} = 0" for c_ in means))
+    return float(w.stat), float(w.pval), len(means)
+
+
+MU_i = mundlak(X_ALL, time=False)
+MU_it = mundlak(X_ALL, time=True)
+
+
+def row(nazwa, h0, stat, pval, rozkl, wniosek):
+    return [nazwa, h0, pl(stat, 2) if not np.isnan(stat) else "–", pv(pval) if not np.isnan(pval) else "–", rozkl, wniosek]
+
+
+dec = lambda pval, a, b: a if pval < 0.05 else b
+T_rows = [
+    row("F: efekty indyw. (Pooled vs FE-i)", "$\\mu_i$ = 0", *F_i[:2], F_i[2], dec(F_i[1], "FE-i", "Pooled")),
+    row("F: efekty czasowe (Pooled vs FE-t)", "$\\lambda_t$ = 0", *F_t[:2], F_t[2], dec(F_t[1], "FE-t", "Pooled")),
+    row("F: oba efekty (Pooled vs FE-it)", "$\\mu_i = \\lambda_t$ = 0", *F_it[:2], F_it[2], dec(F_it[1], "FE-it", "Pooled")),
+    row("F: ef. czasowe przy indyw. (FE-i vs FE-it)", "$\\lambda_t$ = 0", *F_t_i[:2], F_t_i[2], dec(F_t_i[1], "FE-it", "FE-i")),
+    row("F: ef. indyw. przy czasowych (FE-t vs FE-it)", "$\\mu_i$ = 0", *F_i_t[:2], F_i_t[2], dec(F_i_t[1], "FE-it", "FE-t")),
+    row("LM B-P: efekty indywidualne", "$\\sigma^2_\\mu$ = 0", LM_i, 1 - stats.chi2.cdf(LM_i, 1), "$\\chi^2$(1)", dec(1 - stats.chi2.cdf(LM_i, 1), "RE-i", "Pooled")),
+    row("LM B-P: efekty czasowe", "$\\sigma^2_\\lambda$ = 0", LM_t, 1 - stats.chi2.cdf(LM_t, 1), "$\\chi^2$(1)", dec(1 - stats.chi2.cdf(LM_t, 1), "RE-t", "Pooled")),
+    row("LM B-P: oba efekty", "$\\sigma^2_\\mu = \\sigma^2_\\lambda$ = 0", LM_it, 1 - stats.chi2.cdf(LM_it, 2), "$\\chi^2$(2)", dec(1 - stats.chi2.cdf(LM_it, 2), "RE-it", "Pooled")),
+    row("Hausman: FE-i vs RE-i", "RE zgodny", *H_i, f"$\\chi^2$({K})", "nieinterpretowalny" if np.isnan(H_i[1]) else dec(H_i[1], "FE-i", "RE-i")),
+    row("Hausman: FE-t vs RE-t", "RE zgodny", *H_t, f"$\\chi^2$({K})", "nieinterpretowalny" if np.isnan(H_t[1]) else dec(H_t[1], "FE-t", "RE-t")),
+    row("Hausman: FE-it vs RE-it", "RE zgodny", *H_it, f"$\\chi^2$({K})", "nieinterpretowalny" if np.isnan(H_it[1]) else dec(H_it[1], "FE-it", "RE-it")),
+    row("Mundlak: jednokierunkowy", "RE zgodny", MU_i[0], MU_i[1], f"$\\chi^2$({MU_i[2]})", dec(MU_i[1], "FE-i", "RE-i")),
+    row("Mundlak: dwukierunkowy", "RE zgodny", MU_it[0], MU_it[1], f"$\\chi^2$({MU_it[2]})", dec(MU_it[1], "FE-it", "RE-it")),
+]
+```
+
+```{python}
+#| label: tbl-testy
+#| tbl-colwidths: [31, 19, 12, 10, 11, 17]
+#| tbl-cap: "Testy wyboru postaci modelu (wnioski przy poziomie istotności 0,05)"
+show(pd.DataFrame(T_rows, columns=["Test", "H$_0$", "Statystyka", "p", "Rozkład", "Wskazanie"]), index=False)
+```
+
+Wyniki testów (@tbl-testy) prowadzą do jednoznacznego wniosku:
+
+1. **Testy F** odrzucają hipotezę o braku efektów indywidualnych (F = `{python} pl(F_i[0], 1)`) i o braku efektów czasowych (F = `{python} pl(F_t[0], 1)`). Co szczególnie ważne, efekty czasowe są istotne także wtedy, gdy w modelu są już efekty indywidualne (F = `{python} pl(F_t_i[0], 1)`), i odwrotnie. Model regresji łącznej i oba modele jednokierunkowe FE są więc niewystarczające -- potrzebny jest **model dwukierunkowy**.
+2. **Testy Breuscha--Pagana** analogicznie odrzucają hipotezę o zerowej wariancji efektów losowych indywidualnych ($LM_\mu$ = `{python} pl(LM_i, 1)`) i czasowych ($LM_\lambda$ = `{python} pl(LM_t, 1)`). Regresja łączna jest zatem odrzucana także na rzecz modeli RE.
+3. **Test Hausmana** dla modelu dwukierunkowego daje statystykę `{python} pl(H_it[0], 2)` (`{python} pt(H_it[1])`), co oznacza odrzucenie $H_0$ i wybór efektów ustalonych. Ten sam wniosek daje test dla modelu jednokierunkowego z efektami indywidualnymi (H = `{python} pl(H_i[0], 2)`). Jedynie dla modelu z samymi efektami czasowymi test nie odrzuca $H_0$ na poziomie 0,05 (`{python} pt(H_t[1])`), ale model ten jest i tak odrzucany przez testy F na rzecz modelu dwukierunkowego. Wnioski potwierdza odporny test Mundlaka, który bardzo silnie odrzuca $H_0$ zarówno w wariancie jednokierunkowym, jak i dwukierunkowym ($\chi^2$ = `{python} pl(MU_it[0], 1)`). Średnie obiektowe zmiennych są skorelowane z efektami miast (np. miasta o trwale wyższych płacach mają trwale wyższe ceny także z innych powodów), więc estymator RE byłby niezgodny.
+
+**Wybranym modelem jest dwukierunkowy model z efektami ustalonymi (FE-it).** Ekonomicznie jest to w pełni uzasadnione: efekty czasowe pochłaniają wspólne dla kraju czynniki (stopy procentowe NBP, inflację, programy kredytowe, ogólną koniunkturę), a efekty miast -- stałe różnice w atrakcyjności lokalizacji.
+
+```{python}
+share = {v: tw(p[v]).var() / p[v].var() * 100 for v in [Y] + X_ALL}
+```
+
+Wybór modelu dwukierunkowego ma ważną konsekwencję. W modelu FE-it parametry są identyfikowane wyłącznie na podstawie odchyleń zmiennych od średniej dla miasta i od średniej dla roku. Dla ln wynagrodzenia po takiej transformacji zostaje zaledwie `{python} pl(share["ln_wyn"], 1)`% pierwotnej wariancji (płace rosną we wszystkich miastach niemal w tym samym tempie), dla ln ceny `{python} pl(share["ln_cena"], 1)`%, dla bezrobocia `{python} pl(share["bezrobocie"], 1)`%, a dla budownictwa i migracji około `{python} pl(share["mieszk_na_1000"], 0)`%. Dlatego elastyczność płacowa w modelu FE-it jest oszacowana bardzo nieprecyzyjnie i bliska zera, a niski współczynnik R$^2$ within jest naturalną cechą tego modelu, a nie jego wadą -- większość zmienności cen wyjaśniają same efekty.
+
+# Ostateczny dobór zmiennych
+
+## Współliniowość
+
+```{python}
+Xr = sm.add_constant(p[X_ALL]).values
+vif_raw = [variance_inflation_factor(Xr, i) for i in range(1, K + 1)]
+Xw = sm.add_constant(p[X_ALL].apply(tw)).values
+vif_tw = [variance_inflation_factor(Xw, i) for i in range(1, K + 1)]
+```
+
+```{=latex}
+\Needspace{14\baselineskip}
+```
+
+```{python}
+#| label: tbl-vif
+#| tbl-cap: "Współczynniki inflacji wariancji (VIF) dla zmiennych objaśniających"
+show(pd.DataFrame({"Zmienna": [NAZWY[v] for v in X_ALL],
+                   "VIF (dane pierwotne)": [pl(v, 2) for v in vif_raw],
+                   "VIF (po transformacji dwukierunkowej)": [pl(v, 2) for v in vif_tw]}), index=False)
+```
+
+Współczynnik VIF$_j = 1/(1-R^2_j)$, gdzie $R^2_j$ to współczynnik determinacji regresji $j$-tej zmiennej objaśniającej na pozostałe. Wartości powyżej 10 (a według ostrzejszego kryterium powyżej 5) świadczą o szkodliwej współliniowości. Wszystkie wartości VIF (@tbl-vif) są niskie -- najwyższa wynosi `{python} pl(max(vif_raw), 2)` dla danych pierwotnych i `{python} pl(max(vif_tw), 2)` dla danych po transformacji *within*, z której faktycznie korzysta estymator FE-it. Współliniowość nie stanowi problemu, w tym zapowiadana w opisie danych zależność wynagrodzenia i bezrobocia.
+
+## Eliminacja zmiennych nieistotnych
+
+Zastosowano procedurę eliminacji a posteriori (od ogólnego do szczególnego): z modelu FE-it zawierającego wszystkie cztery zmienne usuwano kolejno zmienną o najwyższym p-value w teście t, dopóki wszystkie pozostałe zmienne nie były istotne. Przyjęto poziom istotności $\alpha$ = `{python} pl(ALPHA, 2)` -- ze względu na małą liczbę obiektów (N = 37) przyjęto łagodniejsze kryterium niż standardowe 0,05. Test t: $H_0: \beta_j = 0$ (zmienna nieistotna), $H_1: \beta_j \neq 0$.
+
+```{python}
+xs = X_ALL.copy(); steps = []; k_ = 1
+while True:
+    m = PanelOLS(p[Y], p[xs], entity_effects=True, time_effects=True).fit()
+    pmax = m.pvalues.max(); vmax = m.pvalues.idxmax()
+    steps.append([str(k_), ", ".join(NAZWY[v] for v in xs),
+                  "; ".join(f"{NAZWY[v]}: {pv(m.pvalues[v])}" for v in xs),
+                  NAZWY[vmax] if pmax > ALPHA else "– (koniec)"])
+    if pmax <= ALPHA or len(xs) == 1:
+        break
+    xs.remove(vmax); k_ += 1
+FIN = xs
+```
+
+```{=latex}
+\Needspace{14\baselineskip}
+```
+
+```{python}
+#| label: tbl-krokowa
+#| tbl-cap: "Kolejne kroki eliminacji zmiennych w modelu FE-it (klasyczne błędy standardowe)"
+show(pd.DataFrame(steps, columns=["Krok", "Zmienne w modelu", "p-value", "Usunięta zmienna"]), index=False)
+```
+
+W wyniku procedury (@tbl-krokowa) usunięto saldo migracji oraz ln wynagrodzenia. Ostateczny zestaw zmiennych objaśniających to: **`{python} ", ".join(NAZWY[v] for v in FIN)`**. Usunięcie ln wynagrodzenia nie oznacza, że płace nie mają znaczenia dla cen mieszkań -- oznacza, że w modelu dwukierunkowym ich wpływu nie da się zidentyfikować, bo prawie cała zmienność płac to wspólny trend i stałe różnice między miastami (patrz podrozdział 3.2). Wpływ płac zostanie ponownie zbadany w modelu dynamicznym.
+
+Należy podkreślić, że doboru dokonano przy klasycznych błędach standardowych, które są poprawne tylko przy braku autokorelacji i heteroskedastyczności. Weryfikacja tych założeń jest przedmiotem kolejnego rozdziału.
+
+# Weryfikacja modelu
+
+```{python}
+m_fin = PanelOLS(p[Y], p[FIN], entity_effects=True, time_effects=True).fit()
+e_fin = m_fin.resids
+E = e_fin.values.reshape(N, T)
+
+# --- test Wooldridge'a autokorelacji (regresja w pierwszych różnicach) ---
+def wooldridge_test(data, xs):
+    d = data[[Y] + xs].groupby(level=0).diff().dropna()
+    yd = pd.get_dummies(d.index.get_level_values(1), drop_first=True).astype(float)
+    yd.index = d.index
+    fd = sm.OLS(d[Y], sm.add_constant(pd.concat([d[xs], yd], axis=1))).fit()
+    u = fd.resid; ul = u.groupby(level=0).shift(1); ok = ul.notna()
+    g = pd.factorize(u[ok].index.get_level_values(0))[0]
+    w = sm.OLS(u[ok].values, ul[ok].values).fit(cov_type="cluster", cov_kwds={"groups": g})
+    n_ = len(np.unique(g))
+    F = ((w.params[0] + 0.5) / w.bse[0]) ** 2
+    return w.params[0], F, 1 - stats.f.cdf(F, 1, n_ - 1), n_
+
+
+delta, F_wool, p_wool, n_w = wooldridge_test(p, FIN)
+
+
+# --- test autokorelacji reszt within (H0: rho = -1/(T-1)) ---
+def within_ar_test(e, Tn):
+    el = e.groupby(level=0).shift(1); ok = el.notna()
+    g = pd.factorize(e[ok].index.get_level_values(0))[0]
+    a = sm.OLS(e[ok].values, sm.add_constant(el[ok].values)).fit(cov_type="cluster", cov_kwds={"groups": g})
+    z = (a.params[1] + 1 / (Tn - 1)) / a.bse[1]
+    return a.params[1], z, 2 * (1 - stats.norm.cdf(abs(z)))
+
+
+rho_w, z_war, p_war = within_ar_test(e_fin, T)
+
+
+# --- zmodyfikowany test Walda (heteroskedastyczność grupowa) ---
+def mod_wald(Emat):
+    n_, t_ = Emat.shape
+    si = (Emat ** 2).mean(1); s = (Emat ** 2).mean()
+    Vi = ((Emat ** 2 - si[:, None]) ** 2).sum(1) / (t_ * (t_ - 1))
+    W = ((si - s) ** 2 / Vi).sum()
+    return W, 1 - stats.chi2.cdf(W, n_), n_
+
+
+W_het, p_het, _ = mod_wald(E)
+bp = het_breuschpagan(e_fin.values, sm.add_constant(p[FIN]).values)
+sd_i = pd.Series(np.sqrt((E ** 2).mean(1)), index=p.index.get_level_values(0).unique())
+
+# --- normalność ---
+jb = stats.jarque_bera(e_fin.values)
+sk, ku = stats.skew(e_fin.values), stats.kurtosis(e_fin.values, fisher=False)
+sw = stats.shapiro(e_fin.values)
+
+
+# --- test Pesarana CD ---
+def pesaran_cd(Emat):
+    n_, t_ = Emat.shape
+    Rm = np.corrcoef(Emat); iu = np.triu_indices(n_, 1)
+    CD = np.sqrt(2 * t_ / (n_ * (n_ - 1))) * Rm[iu].sum()
+    return CD, 2 * (1 - stats.norm.cdf(abs(CD))), np.abs(Rm[iu]).mean()
+
+
+CD, p_cd, abs_r = pesaran_cd(E)
+```
+
+Weryfikację przeprowadzono dla modelu FE-it ze zmiennymi `{python} ", ".join(NAZWY[v] for v in FIN)`.
+
+## Autokorelacja składnika losowego
+
+Autokorelacja oznacza, że składniki losowe tego samego miasta w kolejnych latach są ze sobą skorelowane. Estymator FE pozostaje wtedy nieobciążony, ale klasyczne błędy standardowe są niedoszacowane, a testy istotności -- zawodne.
+
+**Test Wooldridge'a** (Wooldridge 2002; Drukker 2003) opiera się na modelu w pierwszych różnicach. Jeśli $\varepsilon_{it}$ nie są autoskorelowane, reszty modelu w różnicach $\Delta e_{it}$ mają autokorelację rzędu pierwszego równą dokładnie $-0{,}5$. Szacuje się regresję $\Delta e_{it} = \delta\, \Delta e_{i,t-1} + \eta_{it}$ i testuje $H_0: \delta = -0{,}5$ (brak autokorelacji rzędu 1 w $\varepsilon_{it}$) wobec $H_1: \delta \ne -0{,}5$, z błędami odpornymi na grupowanie po miastach.
+
+Pomocniczo zastosowano też **test Wooldridge'a dla reszt within** (wariant znany z pakietu `plm` jako `pwartest`): przy braku autokorelacji reszty estymatora *within* mają korelację $-1/(T-1)$, więc testuje się $H_0: \rho = -1/(T-1)$ w regresji $e_{it}$ na $e_{i,t-1}$.
+
+```{=latex}
+\Needspace{14\baselineskip}
+```
+
+```{python}
+#| label: tbl-diag
+#| tbl-colwidths: [27, 31, 14, 12, 16]
+#| tbl-cap: "Testy diagnostyczne reszt modelu FE-it"
+diag = pd.DataFrame([
+    ["Wooldridge (pierwsze różnice)", "brak autokorelacji", pl(F_wool, 2), pv(p_wool), f"F(1, {n_w - 1})"],
+    ["Wooldridge (reszty within)", "brak autokorelacji", pl(z_war, 2), pv(p_war), "N(0, 1)"],
+    ["Zmodyfikowany test Walda", "homoskedastyczność między miastami", pl(W_het, 1), pv(p_het), f"$\\chi^2$({N})"],
+    ["Breusch–Pagan (Koenker)", "wariancja niezależna od X", pl(bp[0], 2), pv(bp[1]), f"$\\chi^2$({len(FIN)})"],
+    ["Jarque–Bera", "normalność reszt", pl(jb.statistic, 2), pv(jb.pvalue), "$\\chi^2$(2)"],
+    ["Shapiro–Wilk", "normalność reszt", pl(sw.statistic, 4), pv(sw.pvalue), "–"],
+    ["Pesaran CD", "brak korelacji między miastami", pl(CD, 2), pv(p_cd), "N(0, 1)"],
+], columns=["Test", "H$_0$", "Statystyka", "p", "Rozkład"])
+show(diag, index=False)
+```
+
+Oba testy jednoznacznie odrzucają hipotezę o braku autokorelacji (@tbl-diag). Oszacowany współczynnik $\hat\delta$ = `{python} pl(delta, 3)` znacznie odbiega od $-0{,}5$. Przy procesie AR(1) zachodzi $\delta = -(1-\rho)/2$, więc implikowany współczynnik autokorelacji składnika losowego wynosi $\hat\rho = 1 + 2\hat\delta$ = `{python} pl(1 + 2 * delta, 3)`. **Składnik losowy jest silnie dodatnio autoskorelowany** -- jeśli ceny w danym mieście odchyliły się od ogólnokrajowej ścieżki, to odchylenie utrzymuje się przez kolejne lata. Jest to typowe dla rynku nieruchomości, na którym ceny dostosowują się powoli.
+
+## Heteroskedastyczność składnika losowego
+
+**Zmodyfikowany test Walda** (Greene 2000) sprawdza, czy wariancja składnika losowego jest jednakowa we wszystkich miastach: $H_0: \sigma^2_i = \sigma^2$ dla każdego $i$, $H_1$: wariancje różnią się między miastami. Statystyka $W = \sum_i (\hat\sigma^2_i - \hat\sigma^2)^2 / \widehat{V}_i$ ma przy $H_0$ rozkład $\chi^2(N)$; test jest odporny na nienormalność składnika losowego. **Test Breuscha--Pagana** w wersji Koenkera sprawdza natomiast, czy wariancja reszt zależy od zmiennych objaśniających ($H_0$: homoskedastyczność).
+
+Test Walda bardzo silnie odrzuca $H_0$ ($W$ = `{python} pl(W_het, 1)`), czyli występuje **heteroskedastyczność między miastami**: odchylenie standardowe reszt waha się od `{python} pl(sd_i.min(), 3)` (`{python} sd_i.idxmin()`) do `{python} pl(sd_i.max(), 3)` (`{python} sd_i.idxmax()`). Jest to zrozumiałe -- w mniejszych miastach średnia cena liczona jest z mniejszej liczby transakcji, więc jest bardziej „zaszumiona”. Test Breuscha--Pagana nie wskazuje natomiast na zależność wariancji od samych zmiennych objaśniających (`{python} pt(bp[1])`).
+
+## Normalność rozkładu reszt
+
+**Test Jarque--Bera** wykorzystuje współczynniki skośności $S$ i kurtozy $K$ reszt: $JB = \frac{n}{6}\left[S^2 + \frac{(K-3)^2}{4}\right] \sim \chi^2(2)$; $H_0$: reszty mają rozkład normalny ($S = 0$, $K = 3$), $H_1$: rozkład nie jest normalny. Uzupełniająco wykonano **test Shapiro--Wilka** o tych samych hipotezach.
+
+```{python}
+#| label: fig-reszty
+#| fig-cap: "Rozkład reszt modelu FE-it: histogram z gęstością rozkładu normalnego (lewy) i wykres kwantyl–kwantyl (prawy)."
+fig, (a1, a2) = plt.subplots(1, 2, figsize=(6.3, 2.8))
+a1.hist(e_fin, bins=35, density=True, color=BLUE, edgecolor="white", linewidth=0.6)
+xx = np.linspace(e_fin.min(), e_fin.max(), 200)
+a1.plot(xx, stats.norm.pdf(xx, e_fin.mean(), e_fin.std()), color=INK, lw=1.5)
+a1.set_xlabel("reszta"); a1.set_ylabel("gęstość")
+(osm, osr), (sl, ic, _) = stats.probplot(e_fin.values, dist="norm")
+a2.scatter(osm, osr, s=8, color=BLUE, edgecolor="white", linewidth=0.3)
+a2.plot(osm, sl * osm + ic, color=INK, lw=1.2)
+a2.set_xlabel("kwantyle teoretyczne N(0,1)"); a2.set_ylabel("kwantyle empiryczne")
+plt.tight_layout(); plt.show()
+```
+
+Skośność reszt wynosi `{python} pl(sk, 3)`, a kurtoza `{python} pl(ku, 3)`. Test Jarque--Bera (JB = `{python} pl(jb.statistic, 2)`, `{python} pt(jb.pvalue)`) odrzuca hipotezę o normalności. Odchylenie wynika głównie z **nieco grubszych ogonów** rozkładu (kurtoza powyżej 3), natomiast rozkład jest niemal symetryczny, co widać na wykresach (@fig-reszty): punkty wykresu kwantyl–kwantyl odchylają się od prostej tylko na krańcach. Przy `{python} NT` obserwacjach brak normalności nie podważa wnioskowania -- na mocy centralnego twierdzenia granicznego rozkłady estymatorów są asymptotycznie normalne. Ma natomiast znaczenie w połączeniu z autokorelacją i heteroskedastycznością, dlatego dalej stosowane są metody odporne.
+
+## Zależność przekrojowa (test dodatkowy)
+
+Ponieważ miasta podlegają tym samym szokom, sprawdzono również korelację reszt między miastami testem **Pesarana CD**: $CD = \sqrt{\frac{2T}{N(N-1)}}\sum_{i<j}\hat\rho_{ij} \sim N(0,1)$, gdzie $\hat\rho_{ij}$ to korelacja reszt miast $i$ i $j$; $H_0$: brak zależności przekrojowej. Statystyka CD = `{python} pl(CD, 2)` (`{python} pt(p_cd)`) wskazuje na **słabą, ale istotną zależność przekrojową**. Efekty czasowe usunęły wspólny szok ogólnokrajowy, ale reszty miast pozostają skorelowane w parach (średnia wartość bezwzględna korelacji wynosi `{python} pl(abs_r, 2)`), np. w obrębie regionów.
+
+## Eliminacja autokorelacji i heteroskedastyczności
+
+Podjęto dwie próby rozwiązania wykrytych problemów.
+
+**(a) Uogólniona MNK (FGLS) z transformacją AR(1) i wagami.** Zakładając, że $\varepsilon_{it} = \rho\,\varepsilon_{i,t-1} + u_{it}$, wszystkie zmienne przekształcono transformacją Cochrane'a--Orcutta $z^*_{it} = z_{it} - \hat\rho\, z_{i,t-1}$ (dla $t \ge 2011$), przyjmując $\hat\rho$ = `{python} pl(1 + 2 * delta, 3)` z testu Wooldridge'a. Następnie oszacowano model FE-it na przekształconych danych metodą ważonej MNK z wagami $1/\hat\sigma^2_i$, co eliminuje heteroskedastyczność między miastami.
+
+**(b) Odporne błędy standardowe.** Estymator FE pozostaje zgodny mimo autokorelacji i heteroskedastyczności -- problemem są tylko błędy standardowe. Porównano: błędy White'a (odporne tylko na heteroskedastyczność), błędy **Arellano** grupowane po miastach (odporne na dowolną autokorelację i heteroskedastyczność w obrębie miasta) oraz błędy **Driscolla--Kraaya** (odporne dodatkowo na zależność przekrojową, wykrytą testem Pesarana).
+
+```{python}
+rho = 1 + 2 * delta
+q = p[[Y] + FIN]
+qs = (q - rho * q.groupby(level=0).shift(1)).dropna()
+m_co = PanelOLS(qs[Y], qs[FIN], entity_effects=True, time_effects=True).fit()
+E_co = m_co.resids.values.reshape(N, T - 1)
+wgt = pd.Series(np.repeat(1 / (E_co ** 2).mean(1), T - 1), index=qs.index)
+m_fgls = PanelOLS(qs[Y], qs[FIN], entity_effects=True, time_effects=True, weights=wgt).fit()
+m_fgls_c = PanelOLS(qs[Y], qs[FIN], entity_effects=True, time_effects=True, weights=wgt).fit(
+    cov_type="clustered", cluster_entity=True)
+e_fgls = m_fgls.resids * np.sqrt(wgt)
+rho_after, z_after, p_after = within_ar_test(e_fgls, T - 1)
+W_after, pW_after, _ = mod_wald(e_fgls.values.reshape(N, T - 1))
+
+BW = int(np.floor(4 * (T / 100) ** (2 / 9)))
+fits = {
+    "klasyczne": m_fin,
+    "White": PanelOLS(p[Y], p[FIN], entity_effects=True, time_effects=True).fit(cov_type="robust"),
+    "Arellano (klastry)": PanelOLS(p[Y], p[FIN], entity_effects=True, time_effects=True).fit(
+        cov_type="clustered", cluster_entity=True),
+    "Driscoll–Kraay": PanelOLS(p[Y], p[FIN], entity_effects=True, time_effects=True).fit(
+        cov_type="kernel", kernel="bartlett", bandwidth=BW),
+    "FGLS AR(1)+wagi": m_fgls,
+    "FGLS, SE klastr.": m_fgls_c,
+}
+```
+
+```{=latex}
+\Needspace{14\baselineskip}
+```
+
+```{python}
+#| label: tbl-korekty
+#| tbl-colwidths: [16, 14, 14, 14, 14, 14, 14]
+#| tbl-cap: "Model FE-it: porównanie estymatorów i błędów standardowych (w nawiasach błędy standardowe)"
+show(tab_models(fits, FIN), index=False)
+```
+
+```{=latex}
+\Needspace{14\baselineskip}
+```
+
+```{python}
+#| label: tbl-pofgls
+#| tbl-cap: "Testy reszt po transformacji AR(1) i ważeniu (FGLS)"
+show(pd.DataFrame([
+    ["Wooldridge (reszty within), H$_0$: brak autokorelacji", pl(z_after, 2), pv(p_after)],
+    ["Zmodyfikowany test Walda, H$_0$: homoskedastyczność", pl(W_after, 2), pv(pW_after)],
+], columns=["Test", "Statystyka", "p"]), index=False)
+```
+
+Transformacja FGLS **w dużej mierze rozwiązała oba problemy** (@tbl-pofgls). Test Walda nie wykrywa już heteroskedastyczności. Współczynnik autokorelacji reszt spadł z `{python} pl(rho_w, 2)` do `{python} pl(rho_after, 2)`; test wciąż wskazuje słabą resztkową autokorelację (`{python} pt(p_after)`), ale jest ona już nieznaczna. Jednocześnie jednak zmieniły się same oszacowania (@tbl-korekty): parametr przy bezrobociu zmalał co do modułu z `{python} pl(m_fin.params["bezrobocie"], 4)` do `{python} pl(m_fgls.params["bezrobocie"], 4)`, a jego istotność wyraźnie osłabła (`{python} pt(m_fgls.pvalues["bezrobocie"])` przy klasycznych i `{python} pt(m_fgls_c.pvalues["bezrobocie"])` przy grupowanych błędach standardowych). Tak duża zmiana po transformacji AR(1) jest sygnałem, że **dynamika procesu nie jest dobrze opisana przez model statyczny z autoskorelowanym składnikiem losowym** -- bieżąca cena zależy raczej bezpośrednio od ceny z poprzedniego roku. Ten wniosek jest punktem wyjścia do budowy modelu dynamicznego w rozdziale 7.
+
+Dla modelu statycznego zastosowano rozwiązanie (b), czyli estymator FE z odpornymi błędami standardowymi, który nie wymaga założenia konkretnej postaci autokorelacji. Ponieważ wykryto jednocześnie autokorelację, heteroskedastyczność i zależność przekrojową, jako podstawowe przyjęto **błędy Driscolla--Kraaya** (jądro Bartletta, szerokość pasma `{python} BW`), które są odporne na wszystkie trzy zjawiska. Błędy Arellano podano jako punkt odniesienia. Odporne błędy standardowe są około dwukrotnie większe od klasycznych, co potwierdza, że wnioskowanie na podstawie klasycznych błędów byłoby zbyt optymistyczne.
+
+# Ostateczna postać modelu i jego ocena
+
+```{python}
+m_dk = fits["Driscoll–Kraay"]; m_cl = fits["Arellano (klastry)"]
+lsdv = smf.ols(f"{Y} ~ " + " + ".join(FIN) + " + C(miasto) + C(rok)", data=df).fit()
+b1, b2 = m_dk.params[FIN[0]], m_dk.params[FIN[1]]
+```
+
+## Postać modelu i istotność zmiennych
+
+Ostateczny model statyczny ma postać:
+$$
+\ln \text{cena}_{it} = \mu_i + \lambda_t + \beta_1\,\text{bezrobocie}_{it} + \beta_2\,\text{mieszk\_na\_1000}_{it} + \varepsilon_{it},
+$$
+a po oszacowaniu:
+
+```{python}
+#| output: asis
+def term(b, se, name):
+    sign = "-" if b < 0 else "+"
+    return f"{sign} \\underset{{({plm(se, 4)})}}{{{plm(abs(b), 4)}}}\\,\\text{{{name}}}_{{it}}"
+print("$$\n\\widehat{\\ln \\text{cena}}_{it} = \\hat\\mu_i + \\hat\\lambda_t "
+      + term(b1, m_dk.std_errors[FIN[0]], "bezrobocie") + " "
+      + term(b2, m_dk.std_errors[FIN[1]], "mieszk\\_na\\_1000") + ",\n$$")
+```
+
+gdzie w nawiasach podano błędy standardowe Driscolla--Kraaya.
+
+```{=latex}
+\Needspace{14\baselineskip}
+```
+
+```{python}
+#| label: tbl-final
+#| tbl-colwidths: [20, 13, 14, 10, 13, 15, 15]
+#| tbl-cap: "Ostateczny model statyczny FE-it (błędy standardowe Driscolla–Kraaya; dla porównania p-value z błędami Arellano)"
+fin_tab = pd.DataFrame({
+    "Zmienna": [NAZWY[v] for v in FIN],
+    "Parametr": [pl(m_dk.params[v], 4) for v in FIN],
+    "Błąd std. (D–K)": [pl(m_dk.std_errors[v], 4) for v in FIN],
+    "t": [pl(m_dk.tstats[v], 2) for v in FIN],
+    "p (D–K)": [pv(m_dk.pvalues[v]) for v in FIN],
+    "p (Arellano)": [pv(m_cl.pvalues[v]) for v in FIN],
+    "Efekt [%]": [pl((np.exp(m_dk.params[v]) - 1) * 100, 2) for v in FIN],
+})
+show(fin_tab, index=False)
+```
+
+Przy błędach Driscolla--Kraaya (@tbl-final) **stopa bezrobocia jest istotna** na poziomie 5% (`{python} pt(m_dk.pvalues[FIN[0]])`), a liczba mieszkań oddanych do użytkowania na 1000 mieszkańców -- na poziomie 10% (`{python} pt(m_dk.pvalues[FIN[1]])`). Łączną istotność zmiennych potwierdza odporny test Walda (F = `{python} pl(m_dk.f_statistic_robust.stat, 2)`, `{python} pt(m_dk.f_statistic_robust.pval)`; $H_0$: wszystkie parametry przy zmiennych objaśniających są równe zeru). Przy błędach Arellano, które nie uwzględniają zależności przekrojowej, istotność jest słabsza (bezrobocie `{python} pt(m_cl.pvalues[FIN[0]])`, mieszkania `{python} pt(m_cl.pvalues[FIN[1]])`). Wnioski co do istotności należy zatem traktować ostrożnie: efekty są statystycznie słabe, a ich siła zależy od przyjętego sposobu korekty wnioskowania.
+
+## Ocena współczynnika determinacji
+
+```{python}
+r2_within = m_dk.rsquared; r2_incl = m_dk.rsquared_inclusive
+```
+
+Dla modelu dwukierunkowego należy rozróżnić dwie miary dopasowania:
+
+- **R$^2$ within** = `{python} pl(r2_within, 3)` -- jaka część zmienności ln ceny *po usunięciu* efektów miast i lat jest wyjaśniana przez zmienne objaśniające. Wartość jest niska: bezrobocie i budownictwo wyjaśniają około `{python} pl(r2_within * 100, 1)`% zmienności odchyleń cen od ogólnokrajowej ścieżki i stałego poziomu miasta.
+- **R$^2$ łącznie z efektami** (model LSDV) = `{python} pl(r2_incl, 3)` -- model jako całość wyjaśnia `{python} pl(r2_incl * 100, 1)`% zmienności ln ceny.
+
+Wysokie R$^2$ całego modelu przy niskim R$^2$ within oznacza, że **ceny mieszkań w miastach są w przeważającej mierze wyjaśniane przez dwa czynniki: stałą „renomę” miasta i wspólny ogólnokrajowy cykl cenowy**. Lokalne zmiany bezrobocia i budownictwa mają znaczenie drugorzędne. Wynik ten nie świadczy o złej jakości modelu: przypomnijmy, że po transformacji dwukierunkowej zostaje tylko `{python} pl(share["ln_cena"], 1)`% pierwotnej wariancji ln ceny.
+
+```{python}
+#| label: fig-efekty
+#| fig-cap: "Oszacowane efekty ustalone: wspólny efekt czasowy (lewy, zmiana ceny względem 2010 r. przy stałych zmiennych objaśniających) i efekty miast (prawy, odchylenie od średniej, wybrane miasta)."
+yr = [0.0] + [lsdv.params[f"C(rok)[T.{r}]"] for r in range(2011, 2025)]
+eff_t = (np.exp(pd.Series(yr, index=range(2010, 2025))) - 1) * 100
+cty = {cname: 0.0 for cname in sorted(df.miasto.unique())}
+for k_, v_ in lsdv.params.items():
+    if k_.startswith("C(miasto)"):
+        cty[k_.split("[T.")[1].rstrip("]")] = v_
+eff_i = pd.Series(cty); eff_i = (np.exp(eff_i - eff_i.mean()) - 1) * 100
+sel = pd.concat([eff_i.sort_values().head(5), eff_i.sort_values().tail(5)])
+fig, (a1, a2) = plt.subplots(1, 2, figsize=(6.3, 3.0), gridspec_kw={"width_ratios": [1, 1.1]})
+a1.plot(eff_t.index, eff_t.values, color=BLUE, marker="o", ms=3.5)
+a1.set_ylabel("% względem 2010"); a1.set_xticks([2010, 2014, 2018, 2022])
+cols = [RED if v < 0 else BLUE for v in sel.values]
+a2.barh(sel.index, sel.values, color=cols, height=0.7)
+a2.axvline(0, color=INK2, lw=0.8); a2.set_xlabel("% względem średniej"); a2.grid(axis="y", visible=False)
+a2.tick_params(axis="y", labelsize=7.5)
+plt.tight_layout(); plt.show()
+```
+
+@fig-efekty przedstawia oszacowane efekty. Wspólny efekt czasowy pokazuje, że przy niezmienionym bezrobociu i budownictwie ceny wzrosłyby w latach 2010--2024 o około `{python} pl(eff_t.iloc[-1], 0)`% -- jest to „czysty” ogólnokrajowy cykl cenowy (inflacja, stopy procentowe, kredyt). Efekty miast wskazują, że najdroższe są, przy tych samych wartościach zmiennych, `{python} ", ".join(eff_i.sort_values().tail(3).index[::-1])`, a najtańsze `{python} ", ".join(eff_i.sort_values().head(3).index)`.
+
+## Interpretacja parametrów i odporność wyników
+
+- **Bezrobocie** ($\hat\beta_1$ = `{python} pl(b1, 4)`): wzrost stopy bezrobocia o 1 punkt procentowy (w stosunku do przeciętnego poziomu w danym mieście i do ogólnokrajowej sytuacji w danym roku) wiąże się ze spadkiem średniej ceny 1 m$^2$ o około `{python} pl(abs((np.exp(b1) - 1) * 100), 2)`%, ceteris paribus. Kierunek wpływu jest zgodny z hipotezą 2: gorsza sytuacja na lokalnym rynku pracy osłabia popyt na mieszkania.
+- **Mieszkania oddane do użytkowania** ($\hat\beta_2$ = `{python} pl(b2, 4)`): oddanie do użytkowania jednego mieszkania więcej na 1000 mieszkańców wiąże się z ceną wyższą o około `{python} pl((np.exp(b2) - 1) * 100, 2)`%. Dodatni znak nie oznacza, że budowa mieszkań podnosi ceny -- odzwierciedla odwrotną przyczynowość (hipoteza 4): w miastach i latach, w których ceny rosną szybciej, deweloperzy oddają więcej mieszkań. Parametr należy więc interpretować jako miarę współwystępowania, a nie efekt przyczynowy.
+- **Efekty ustalone** $\hat\mu_i$ i $\hat\lambda_t$ opisują odpowiednio stały poziom cen w mieście oraz wspólną ścieżkę cen w czasie (@fig-efekty).
+
+```{=latex}
+\Needspace{14\baselineskip}
+```
+
+```{python}
+#| label: tbl-odpornosc
+#| tbl-cap: "Odporność wyników na zmiany granic administracyjnych (FE-it, błędy Driscolla–Kraaya)"
+pr = p.drop(index=["Zielona Góra", "Opole"], level=0)
+m_rob = PanelOLS(pr[Y], pr[FIN], entity_effects=True, time_effects=True).fit(
+    cov_type="kernel", kernel="bartlett", bandwidth=BW)
+show(tab_models({"Pełna próba (37 miast)": m_dk, "Bez Zielonej Góry i Opola (35)": m_rob}, FIN), index=False)
+```
+
+Usunięcie z próby Zielonej Góry i Opola, których granice zmieniły się w badanym okresie, prawie nie zmienia oszacowań (@tbl-odpornosc), więc zmiany granic nie wpływają na wnioski.
+
+Podsumowując ocenę modelu statycznego: wybrana postać (FE-it) jest uzasadniona testami, a kierunki wpływu zmiennych są zgodne z teorią. Efekty lokalnych zmiennych są jednak słabe i zależą od sposobu korekty błędów standardowych, a po transformacji AR(1) wpływ bezrobocia wyraźnie słabnie. Silna autokorelacja składnika losowego sugeruje, że właściwszy opis zjawiska da model dynamiczny.
+
+# Model dynamiczny
+
+## Specyfikacja i metoda estymacji
+
+Model dynamiczny zawiera opóźnioną zmienną zależną:
+$$
+\ln \text{cena}_{it} = \gamma \ln \text{cena}_{i,t-1} + \mathbf{x}_{it}'\boldsymbol\beta + \mu_i + \lambda_t + \varepsilon_{it}.
+$$
+Parametr $\gamma$ mierzy bezwładność cen, $\boldsymbol\beta$ to efekty krótkookresowe, a efekty długookresowe wynoszą $\boldsymbol\beta/(1-\gamma)$.
+
+Estymacja takiego modelu jest trudniejsza niż modelu statycznego. Ponieważ $\ln\text{cena}_{i,t-1}$ zależy od $\mu_i$, MNK na połączonych danych daje oszacowanie $\gamma$ **obciążone w górę**. Estymator *within* również jest niezgodny przy ustalonym $T$: zmienna $\ln\text{cena}_{i,t-1} - \overline{\ln\text{cena}}_{i}$ jest skorelowana z $\varepsilon_{it} - \bar\varepsilon_i$ (**obciążenie Nickella**, rzędu $-(1+\gamma)/(T-1)$, przy $T = 15$ istotne), co daje oszacowanie **obciążone w dół**. Prawidłowe oszacowanie $\gamma$ powinno więc leżeć między wynikiem MNK a FE.
+
+Zastosowano dwa estymatory zgodne:
+
+- **Estymator Andersona--Hsiao**: model w pierwszych różnicach (usuwają $\mu_i$) szacowany MZI, z instrumentem $\ln\text{cena}_{i,t-2}$ dla $\Delta\ln\text{cena}_{i,t-1}$.
+- **Estymator GMM Arellano--Bonda** (*difference GMM*): również model w różnicach, ale z wieloma instrumentami -- opóźnieniami zmiennej zależnej o 2--4 okresy. Zmienną `mieszk_na_1000` potraktowano jako **endogeniczną** (z powodu odwrotnej przyczynowości) i instrumentowano jej opóźnieniami o 2--3 okresy; pozostałe zmienne potraktowano jako egzogeniczne. Zastosowano estymator dwukrokowy z korektą błędów standardowych Windmeijera (2005) i *zwiniętą* (*collapsed*) macierzą instrumentów (Roodman 2009), żeby liczba instrumentów była mniejsza od liczby miast (N = 37). Efekty czasowe uwzględniono przez zmienne zero-jedynkowe dla lat.
+
+Poprawność estymatora GMM weryfikują testy:
+
+- **testy Arellano--Bonda autokorelacji** reszt w różnicach: $H_0$: brak autokorelacji rzędu $j$. Autokorelacja rzędu 1 (AR(1)) jest oczekiwana z konstrukcji ($\Delta\varepsilon_{it}$ i $\Delta\varepsilon_{i,t-1}$ mają wspólny składnik), natomiast **brak autokorelacji rzędu 2** jest warunkiem poprawności instrumentów;
+- **test Hansena** nadmiernej identyfikacji: $H_0$: instrumenty są poprawne (nieskorelowane ze składnikiem losowym), statystyka $J \sim \chi^2(L-K)$, gdzie $L$ to liczba instrumentów, a $K$ -- parametrów. Zbyt wysokie p-value (bliskie 1) jest sygnałem nadmiaru instrumentów.
+
+```{python}
+#| label: gmm-funkcja
+def ab_gmm(data, y, exog, endog, id_="miasto", t_="rok", ylags=(2, 4), elags=(2, 3)):
+    """Estymator GMM Arellano-Bonda (różnicowy), jedno- i dwukrokowy.
+    Zwinięte instrumenty, zmienne zero-jedynkowe dla lat w równaniu w różnicach,
+    korekta Windmeijera, testy AR(1)/AR(2) Arellano-Bonda, test Hansena."""
+    data = data.sort_values([id_, t_])
+    ids = data[id_].unique(); years = np.sort(data[t_].unique()); est_years = years[2:]
+    Xs, Ys, Zs = [], [], []
+    for i in ids:
+        g = data[data[id_] == i].set_index(t_)
+        rx, ry, rz = [], [], []
+        for t in est_years:
+            dums = [1.0 if t == s else 0.0 for s in est_years]
+            rx.append([g.at[t - 1, y] - g.at[t - 2, y]]
+                      + [g.at[t, v] - g.at[t - 1, v] for v in exog + endog] + dums)
+            ry.append(g.at[t, y] - g.at[t - 1, y])
+            z = [g.at[t - l, y] if (t - l) in g.index else 0.0 for l in range(ylags[0], ylags[1] + 1)]
+            for v in endog:
+                z += [g.at[t - l, v] if (t - l) in g.index else 0.0 for l in range(elags[0], elags[1] + 1)]
+            z += [g.at[t, v] - g.at[t - 1, v] for v in exog] + dums
+            rz.append(z)
+        Xs.append(np.array(rx)); Ys.append(np.array(ry)); Zs.append(np.array(rz))
+    names = ["L1." + y] + exog + endog + [f"rok{s}" for s in est_years]
+    Ti = len(est_years); K_ = Xs[0].shape[1]; L_ = Zs[0].shape[1]
+    H = 2 * np.eye(Ti) - np.eye(Ti, k=1) - np.eye(Ti, k=-1)
+    ZX = sum(Z.T @ X for Z, X in zip(Zs, Xs)); Zy = sum(Z.T @ yy for Z, yy in zip(Zs, Ys))
+
+    def est(A):
+        Mi = np.linalg.inv(ZX.T @ A @ ZX)
+        return Mi @ ZX.T @ A @ Zy, Mi
+
+    A1 = np.linalg.pinv(sum(Z.T @ H @ Z for Z in Zs))
+    b1, M1 = est(A1)
+    u1 = [yy - X @ b1 for yy, X in zip(Ys, Xs)]
+    S1 = sum(Z.T @ np.outer(u, u) @ Z for Z, u in zip(Zs, u1))
+    V1r = M1 @ ZX.T @ A1 @ S1 @ A1 @ ZX @ M1
+    A2 = np.linalg.pinv(S1)
+    b2, M2 = est(A2)
+    u2 = [yy - X @ b2 for yy, X in zip(Ys, Xs)]
+    g2 = sum(Z.T @ u for Z, u in zip(Zs, u2))
+    D = np.zeros((K_, K_))
+    for k in range(K_):
+        dW = -sum(Z.T @ (np.outer(X[:, k], u) + np.outer(u, X[:, k])) @ Z for Z, X, u in zip(Zs, Xs, u1))
+        D[:, k] = -M2 @ ZX.T @ A2 @ dW @ A2 @ g2
+    V2 = M2 + D @ M2 + M2 @ D.T + D @ V1r @ D.T  # korekta Windmeijera
+    J = float(g2 @ A2 @ g2)
+
+    def ar_test(j):
+        num = s1 = 0.0; wX = np.zeros(K_); wZu = np.zeros(L_)
+        for Z, X, u in zip(Zs, Xs, u2):
+            w = np.r_[np.zeros(j), u[:-j]]
+            num += w @ u; s1 += (w @ u) ** 2; wX += w @ X; wZu += Z.T @ u * (w @ u)
+        z = num / np.sqrt(s1 - 2 * wX @ M2 @ ZX.T @ A2 @ wZu + wX @ V2 @ wX)
+        return z, 2 * (1 - stats.norm.cdf(abs(z)))
+
+    se = np.sqrt(np.diag(V2))
+    return SimpleNamespace(
+        params=pd.Series(b2, index=names), std_errors=pd.Series(se, index=names),
+        pvalues=pd.Series(2 * (1 - stats.norm.cdf(np.abs(b2 / se))), index=names),
+        cov=pd.DataFrame(V2, index=names, columns=names),
+        J=J, dfJ=L_ - K_, pJ=1 - stats.chi2.cdf(J, L_ - K_), ar1=ar_test(1), ar2=ar_test(2),
+        n_instr=L_, nobs=len(ids) * Ti)
+```
+
+```{python}
+# --- estymatory odniesienia: MNK i FE z opóźnioną zmienną zależną ---
+dq = p.copy()
+dq["L1.ln_cena"] = dq.groupby(level=0)[Y].shift(1)
+dq = dq.dropna(subset=["L1.ln_cena"])
+XD = ["L1.ln_cena"] + X_ALL
+m_ols_d = PanelOLS(dq[Y], sm.add_constant(dq[XD]), time_effects=True).fit(cov_type="clustered", cluster_entity=True)
+m_fe_d = PanelOLS(dq[Y], dq[XD], entity_effects=True, time_effects=True).fit(cov_type="clustered", cluster_entity=True)
+
+# --- Anderson-Hsiao: pierwsze różnice, instrument ln cena_{t-2} ---
+ah = p[[Y] + X_ALL].copy()
+ah["L1"] = ah.groupby(level=0)[Y].shift(1); ah["L2"] = ah.groupby(level=0)[Y].shift(2)
+dah = ah[[Y] + X_ALL + ["L1"]].groupby(level=0).diff()
+dah["L2"] = ah["L2"]; dah = dah.dropna()
+yd = pd.get_dummies(dah.index.get_level_values(1), prefix="r").astype(float); yd.index = dah.index
+m_ah = IV2SLS(dah[Y], pd.concat([dah[X_ALL], yd], axis=1), dah[["L1"]].rename(columns={"L1": "L1.ln_cena"}),
+              dah[["L2"]]).fit(cov_type="clustered", clusters=pd.Series(pd.factorize(dah.index.get_level_values(0))[0], index=dah.index))
+
+# --- GMM Arellano-Bonda: model ogólny i eliminacja zmiennych ---
+EXOG0 = ["ln_wyn", "bezrobocie", "saldo_migr_na_1000"]; ENDOG0 = ["mieszk_na_1000"]
+g_full = ab_gmm(df, Y, EXOG0, ENDOG0)
+ex, en = EXOG0.copy(), ENDOG0.copy(); gsteps = []; g_cur = g_full; k_ = 1
+while True:
+    vv_ = ex + en
+    pmax = g_cur.pvalues[vv_].max(); vmax = g_cur.pvalues[vv_].idxmax()
+    gsteps.append([str(k_), ", ".join(NAZWY[v] for v in vv_),
+                   "; ".join(f"{NAZWY[v]}: {pv(g_cur.pvalues[v])}" for v in vv_),
+                   NAZWY[vmax] if pmax > ALPHA else "– (koniec)"])
+    if pmax <= ALPHA or len(vv_) == 1:
+        break
+    (ex if vmax in ex else en).remove(vmax)
+    g_cur = ab_gmm(df, Y, ex, en); k_ += 1
+g_fin = g_cur; DFIN = ex + en
+```
+
+## Wyniki estymacji
+
+```{=latex}
+\Needspace{14\baselineskip}
+```
+
+```{python}
+#| label: tbl-dyn-kroki
+#| tbl-cap: "Eliminacja zmiennych nieistotnych w modelu GMM Arellano–Bonda (dwukrokowy, błędy Windmeijera)"
+show(pd.DataFrame(gsteps, columns=["Krok", "Zmienne (poza ln cena$_{t-1}$)", "p-value", "Usunięta zmienna"]), index=False)
+```
+
+```{python}
+#| label: tbl-dyn
+#| tbl-colwidths: [20, 16, 16, 16, 16, 16]
+#| tbl-cap: "Oszacowania modelu dynamicznego (zmienna zależna: ln cena 1 m$^2$; we wszystkich modelach efekty czasowe). W nawiasach błędy standardowe: dla MNK, FE i A–H grupowane po miastach, dla GMM dwukrokowe z korektą Windmeijera."
+mods = {"MNK": m_ols_d, "FE": m_fe_d, "Anderson–Hsiao": m_ah, "GMM A–B ogólny": g_full, "GMM A–B końcowy": g_fin}
+extra = {
+    "Liczba obserwacji": [str(int(m_ols_d.nobs)), str(int(m_fe_d.nobs)), str(int(m_ah.nobs)), str(g_full.nobs), str(g_fin.nobs)],
+    "Liczba instrumentów": ["–", "–", "1", str(g_full.n_instr), str(g_fin.n_instr)],
+    "AR(1): z (p)": ["–", "–", "–", f"{pl(g_full.ar1[0], 2)} ({pv(g_full.ar1[1])})", f"{pl(g_fin.ar1[0], 2)} ({pv(g_fin.ar1[1])})"],
+    "AR(2): z (p)": ["–", "–", "–", f"{pl(g_full.ar2[0], 2)} ({pv(g_full.ar2[1])})", f"{pl(g_fin.ar2[0], 2)} ({pv(g_fin.ar2[1])})"],
+    "Hansen J (p)": ["–", "–", "–", f"{pl(g_full.J, 2)} ({pv(g_full.pJ)})", f"{pl(g_fin.J, 2)} ({pv(g_fin.pJ)})"],
+}
+show(tab_models(mods, XD, extra=extra), index=False)
+```
+
+```{python}
+gam = g_fin.params["L1.ln_cena"]; bw = g_fin.params["ln_wyn"]
+lr = bw / (1 - gam)
+grad = np.array([bw / (1 - gam) ** 2, 1 / (1 - gam)])
+Vg = g_fin.cov.loc[["L1.ln_cena", "ln_wyn"], ["L1.ln_cena", "ln_wyn"]].values
+se_lr = float(np.sqrt(grad @ Vg @ grad)); p_lr = 2 * (1 - stats.norm.cdf(abs(lr / se_lr)))
+half = np.log(0.5) / np.log(gam)
+```
+
+## Weryfikacja modelu dynamicznego
+
+Model dynamiczny przechodzi wszystkie testy diagnostyczne (@tbl-dyn):
+
+- **Test AR(1)** odrzuca $H_0$ (z = `{python} pl(g_fin.ar1[0], 2)`, `{python} pt(g_fin.ar1[1])`) -- ujemna autokorelacja rzędu 1 reszt w różnicach jest oczekiwana i potwierdza poprawność specyfikacji.
+- **Test AR(2)** nie daje podstaw do odrzucenia $H_0$ (`{python} pt(g_fin.ar2[1])`) -- brak autokorelacji rzędu 2 oznacza, że składnik losowy $\varepsilon_{it}$ w poziomach nie jest autoskorelowany, a opóźnienia zmiennej zależnej o co najmniej 2 okresy są poprawnymi instrumentami. W odróżnieniu od modelu statycznego **problem autokorelacji został w modelu dynamicznym rozwiązany** -- zależność między kolejnymi okresami jest opisywana jawnie przez $\gamma$.
+- **Test Hansena** nie daje podstaw do odrzucenia hipotezy o poprawności instrumentów (`{python} pt(g_fin.pJ)`), a jego p-value nie jest podejrzanie bliskie 1. Liczba instrumentów (`{python} g_fin.n_instr`) jest mniejsza od liczby miast (`{python} N`).
+- **Oszacowanie $\gamma$ leży w przedziale wyznaczonym przez estymatory obciążone**: FE (`{python} pl(m_fe_d.params["L1.ln_cena"], 3)`) < GMM (`{python} pl(gam, 3)`) < MNK (`{python} pl(m_ols_d.params["L1.ln_cena"], 3)`), zgodnie z teorią (Bond 2002). Estymator Andersona--Hsiao daje oszacowanie `{python} pl(m_ah.params["L1.ln_cena"], 3)`, czyli o podobnej wartości, ale z dużym błędem standardowym, ponieważ wykorzystuje tylko jeden instrument.
+
+W modelu ogólnym (z mieszkaniami traktowanymi jako zmienna endogeniczna) zmienne `mieszk_na_1000`, bezrobocie i saldo migracji okazały się nieistotne i zostały kolejno usunięte (@tbl-dyn-kroki). Model końcowy zawiera opóźnioną zmienną zależną i ln wynagrodzenia.
+
+## Interpretacja modelu dynamicznego
+
+Ostateczny model dynamiczny (w nawiasach błędy standardowe Windmeijera):
+
+```{python}
+#| output: asis
+print("$$\n\\widehat{\\ln\\text{cena}}_{it} = "
+      f"\\underset{{({plm(g_fin.std_errors['L1.ln_cena'], 3)})}}{{{plm(gam, 3)}}}\\,\\ln\\text{{cena}}_{{i,t-1}} + "
+      f"\\underset{{({plm(g_fin.std_errors['ln_wyn'], 3)})}}{{{plm(bw, 3)}}}\\,\\ln\\text{{wyn}}_{{it}} + \\hat\\mu_i + \\hat\\lambda_t.\n$$")
+```
+
+- **Bezwładność cen** ($\hat\gamma$ = `{python} pl(gam, 3)`, `{python} pt(g_fin.pvalues["L1.ln_cena"])`): ceny mieszkań silnie zależą od swojego poziomu z poprzedniego roku. Szok cenowy wygasa w tempie około `{python} pl((1 - gam) * 100, 0)`% rocznie; połowa dostosowania do nowej równowagi następuje po około `{python} pl(half, 1)` roku. Potwierdza to wniosek z rozdziału 5: autokorelacja w modelu statycznym była objawem pominiętej dynamiki.
+- **Elastyczność krótkookresowa względem wynagrodzeń** ($\hat\beta$ = `{python} pl(bw, 3)`, `{python} pt(g_fin.pvalues["ln_wyn"])`): wzrost wynagrodzeń w mieście o 1% (ponad wspólny trend ogólnokrajowy) podnosi cenę 1 m$^2$ w tym samym roku o około `{python} pl(bw, 2)`%. Parametr jest istotny na poziomie 10%.
+- **Elastyczność długookresowa** $\hat\beta/(1-\hat\gamma)$ = `{python} pl(lr, 3)` (błąd standardowy metodą delta `{python} pl(se_lr, 3)`, `{python} pt(p_lr)`): trwały wzrost płac o 1% podnosi docelowo ceny mieszkań o około `{python} pl(lr, 2)`%. Ceny reagują więc na płace mniej niż proporcjonalnie, a pełny efekt rozkłada się na kilka lat.
+
+Model dynamiczny pozwolił zatem zidentyfikować wpływ wynagrodzeń, którego nie dało się uchwycić w statycznym modelu dwukierunkowym: płace oddziałują na ceny z opóźnieniem, a model statyczny, zakładający natychmiastowe dostosowanie, tego efektu nie wychwytywał.
+
+# Podsumowanie
+
+Celem projektu było zbudowanie i zweryfikowanie modelu panelowego opisującego średnią cenę 1 m$^2$ mieszkań w 37 największych polskich miastach w latach 2010--2024. Najważniejsze wnioski są następujące:
+
+1. **Właściwą postacią modelu statycznego jest dwukierunkowy model z efektami ustalonymi.** Testy F i Breuscha--Pagana wykazały istotność zarówno efektów indywidualnych, jak i czasowych, a testy Hausmana i Mundlaka -- korelację efektów miast ze zmiennymi objaśniającymi. Modele bez efektów czasowych prowadzą do regresji pozornej: elastyczność ceny względem płac bliska 1 wynikała w nich ze wspólnego trendu.
+2. **Ceny mieszkań są w przeważającej mierze wyjaśniane przez stały poziom cen w mieście i wspólny ogólnokrajowy cykl** (R$^2$ modelu z efektami `{python} pl(r2_incl, 3)`). Ogólnokrajowy efekt czasowy, przy stałych zmiennych lokalnych, odpowiada wzrostowi cen o około `{python} pl(eff_t.iloc[-1], 0)`% w latach 2010--2024.
+3. W modelu statycznym **istotne okazały się stopa bezrobocia** (wzrost o 1 p.p. obniża cenę o ok. `{python} pl(abs((np.exp(b1) - 1) * 100), 2)`%) **i liczba oddawanych mieszkań** (dodatni związek interpretowany jako odwrotna przyczynowość). Efekty te są jednak słabe statystycznie i zależą od sposobu korekty błędów standardowych.
+4. Weryfikacja wykazała **silną dodatnią autokorelację, heteroskedastyczność między miastami, słabą zależność przekrojową i nienormalność reszt** (grube ogony). Transformacja FGLS (AR(1) + wagi) usunęła heteroskedastyczność i w dużej mierze autokorelację, ale zmieniła oszacowania. W modelu ostatecznym zastosowano odporne błędy Driscolla--Kraaya.
+5. **Model dynamiczny** oszacowany estymatorem GMM Arellano--Bonda przechodzi testy AR(2) i Hansena. Ukazuje on dużą bezwładność cen ($\gamma \approx$ `{python} pl(gam, 2)`) i pozwala zidentyfikować wpływ wynagrodzeń: elastyczność krótkookresowa wynosi ok. `{python} pl(bw, 2)`, a długookresowa ok. `{python} pl(lr, 2)`.
+
+Hipotezy 1 i 2 zostały częściowo potwierdzone (wpływ płac -- w modelu dynamicznym, wpływ bezrobocia -- w modelu statycznym, w obu przypadkach na granicy istotności). Hipotezy 3 (wpływ migracji) nie potwierdzono. W przypadku hipotezy 4 dodatnia zależność ceny od liczby oddawanych mieszkań wskazuje na dominację odwrotnej przyczynowości.
+
+**Ograniczenia badania**: mała liczba obiektów (N = 37) ogranicza precyzję estymatorów GMM i moc testów; średnia cena 1 m$^2$ nie uwzględnia zmian struktury sprzedawanych mieszkań (standard, lokalizacja, rynek pierwotny/wtórny); dane o ludności zawierają przerwę w 2020 r. Rozszerzeniem badania mogłoby być włączenie zmiennych makroekonomicznych zamiast efektów czasowych (np. oprocentowania kredytów hipotecznych), co pozwoliłoby ocenić, które czynniki ogólnokrajowe stoją za wspólnym cyklem cen.
+
+# Bibliografia {.unnumbered}
+
+- Arellano, M., Bond, S. (1991). Some Tests of Specification for Panel Data: Monte Carlo Evidence and an Application to Employment Equations. *Review of Economic Studies*, 58(2), 277--297.
+- Baltagi, B. H. (2021). *Econometric Analysis of Panel Data* (6th ed.). Springer.
+- Bond, S. (2002). Dynamic panel data models: a guide to micro data methods and practice. *Portuguese Economic Journal*, 1, 141--162.
+- Driscoll, J. C., Kraay, A. C. (1998). Consistent Covariance Matrix Estimation with Spatially Dependent Panel Data. *Review of Economics and Statistics*, 80(4), 549--560.
+- Drukker, D. M. (2003). Testing for serial correlation in linear panel-data models. *Stata Journal*, 3(2), 168--177.
+- Pesaran, M. H. (2004). General Diagnostic Tests for Cross Section Dependence in Panels. *CESifo Working Paper*, 1229.
+- Roodman, D. (2009). How to do xtabond2: An introduction to difference and system GMM in Stata. *Stata Journal*, 9(1), 86--136.
+- Windmeijer, F. (2005). A finite sample correction for the efficiency of linear two-step GMM estimators. *Journal of Econometrics*, 126(1), 25--51.
+- Wooldridge, J. M. (2010). *Econometric Analysis of Cross Section and Panel Data* (2nd ed.). MIT Press.
+- GUS, Bank Danych Lokalnych, https://bdl.stat.gov.pl (dostęp: grudzień 2026).

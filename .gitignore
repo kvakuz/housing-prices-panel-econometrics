@@ -1,0 +1,15 @@
+# Quarto
+/.quarto/
+*_files/
+*.tex
+*.log
+
+# Python / Jupyter
+__pycache__/
+.ipynb_checkpoints/
+.venv/
+venv/
+
+# OS
+.DS_Store
+Thumbs.db
